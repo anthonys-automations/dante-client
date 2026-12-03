@@ -25,6 +25,8 @@ cc -O2 -o "$W/udpdropcheck" "$D/udpdropcheck.c"
 cc -O2 -o "$W/fdreusecheck" "$D/fdreusecheck.c"
 cc -O2 -o "$W/stalecheck" "$D/stalecheck.c"
 cc -O2 -pthread -o "$W/dnsracecheck" "$D/dnsracecheck.c"
+cc -O2 -o "$W/controlgonecheck" "$D/controlgonecheck.c"
+cc -O2 -o "$W/pendingpeercheck" "$D/pendingpeercheck.c"
 
 srv() { # GATEWAY DELAY FAIL_EVERY HOST [UDP_HOST]
   stop_server
@@ -105,6 +107,18 @@ sc() { # numbers of finished, closed connects work for new sockets
   srv "$GW" 0 1 "$HOST"
   client 30 "$W/stalecheck" 20
 }
+cg() { # the control socket of a connect in progress closed by someone else
+  for mode in closed reused; do
+    echo "## connect whose control socket was closed ($mode) via $GW"
+    srv "$GW" 1 0 "$HOST"
+    client 30 "$W/controlgonecheck" "$mode"
+  done
+}
+pp() { # getpeername()/getsockname() while connects are in progress
+  echo "## getpeername()/getsockname() during 20 non-blocking connects via $GW"
+  srv "$GW" 1 0 "$HOST"
+  client 20 "$W/pendingpeercheck" 20
+}
 fr() { # connects given up on while negotiating; their numbers reused for files
   echo "## abandoned non-blocking connects, descriptors reused for files, via $GW"
   srv "$GW" 1 0 "$HOST"
@@ -153,6 +167,8 @@ for HOST in 127.0.0.1 ::1; do
   fr
   dr
   sc
+  cg
+  pp
 done
 
 gai

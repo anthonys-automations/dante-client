@@ -97,6 +97,13 @@ and enforce network policy separately if proxy use is mandatory.
   process-wide counter: while any thread resolved, every thread's socket
   calls went native (unproxied), and racing updates could leave it set for
   good, after which nothing was proxied any more.
+- The control socket of a connect in progress is tracked by identity, not
+  just by descriptor number. If something closed the number, the
+  connect-child's reply used to match no connect (it hung), or the next
+  connect's, once the number was reused. Otherwise libdsocks aborted the
+  program in `sigio()` (`dup2()` failing with EBADF). The reply now finds its
+  connect, which completes using the socket the connect-child returned.
+  libdsocks no longer closes such a number again.
 - The library requests a 2 MiB default thread stack for musl, including
   threads in the preloaded application.
 
@@ -111,8 +118,10 @@ See the [worker patch](dante-connectchild-workers.patch),
 [string buffers patch](dante-static-buffers-tls.patch),
 [resocket bind patch](dante-resocket-bind-fallback.patch),
 [UDP association patch](dante-udp-association-closed.patch),
-[pending connect patch](dante-pending-connect-fd.patch) and
-[resolver patch](dante-dns-thread-local.patch) for implementation details.
+[pending connect patch](dante-pending-connect-fd.patch),
+[resolver patch](dante-dns-thread-local.patch) and
+[control socket patch](dante-control-identity.patch) for implementation
+details.
 
 ## Build and test
 
@@ -136,8 +145,11 @@ left without an association after the server ended it
 (`test/udpdropcheck.c`), a reused descriptor clobbered or a socket leaked
 after an abandoned connect (`test/fdreusecheck.c`, `test/stalecheck.c`), a
 connect that goes unproxied while other threads resolve
-(`test/dnsracecheck.c`), or a libdsocks helper process left behind stops the
-build. Test tools stay out of the final image.
+(`test/dnsracecheck.c`), a connect torn down by `getpeername()` while in
+progress (`test/pendingpeercheck.c`), a connect that hangs or aborts the
+program after its control socket was closed elsewhere
+(`test/controlgonecheck.c`), or a libdsocks helper process left behind stops
+the build. Test tools stay out of the final image.
 
 See [image builds and versioning](docs/image-versioning.md) for release tags,
 publication, and Renovate. Repository code is licensed under

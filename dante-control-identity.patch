@@ -1,0 +1,328 @@
+dante 1.4.4 libdsocks: control socket of a connect in progress by identity
+
+Applies on top of the other dante-*.patch files.
+
+While a non-blocking connect is in progress libdsocks has a control socket
+of its own (the one negotiating with the proxy), registered by descriptor
+number. When the connect-child replies, sigio() looks the entry up by
+comparing the returned socket with the descriptor behind that number, and
+then dup2()s the number onto the program's placeholder. If something closed
+that number meanwhile (a second close of a number that was ours once, or of
+entries copied by socks_addrdup(), which for a connect shared the number):
+
+- the reply matched no entry any more, so the connect never finished or
+  failed: the program waited on its placeholder forever;
+- once the number was reused for the control socket of the next connect,
+  that connect's reply matched the stale entry: it went to the wrong
+  descriptor and its own connect hung, and so on, one off from then on;
+- otherwise dup2() failed with EBADF and libdsocks aborted the program
+  (assertion "errno != EBADF" in sigio()). Under transmission, after days of
+  peer churn, that took the daemon down (SIGABRT; a crash, exit 139, where
+  the host's AppArmor profile does not allow SIGABRT);
+- socks_rmaddr() and socks_nbconnectroute() closed such a number again,
+  under whatever owned it by then.
+
+Now:
+
+- the control socket's identity (st_dev/st_ino) is recorded when the
+  connect starts, and replies are matched on that (socks_addrcontrol());
+- if our number for it was closed, sigio() continues with a dup() of the
+  returned socket, which is the same one, and the connect completes;
+  should that fail too, the connect fails (ECONNREFUSED) instead of the
+  program being aborted;
+- libdsocks closes or dup2()s a control number only while it still is that
+  socket (socks_controlisours());
+- socks_addrdup() gives a copy of a connect in progress its own descriptor
+  for the control socket;
+- socks_addrisours() takes a descriptor that still is the placeholder of a
+  connect in progress for ours: its address can not match yet, and callers
+  drop entries that are not ours, closing the connect's control socket.
+
+Tests: test/controlgonecheck.c, test/pendingpeercheck.c (via test/run.sh).
+
+--- a/include/common.h
++++ b/include/common.h
+@@ -2365,6 +2365,15 @@
+                                      * reused the number for something else).
+                                      */
+    ino_t        pendingino;
++   dev_t        controldev;         /*
++                                     * identity of our control socket while
++                                     * a non-blocking connect is in progress;
++                                     * 0 if not known.  We close or dup2()
++                                     * the control descriptor only while it
++                                     * is still that socket: the number may
++                                     * have been closed elsewhere and reused.
++                                     */
++   ino_t        controlino;
+ 
+    union {
+       sockshost_t   accepted;   /* address server accepted for us.     */
+--- a/include/socks.h
++++ b/include/socks.h
+@@ -663,6 +663,14 @@
+ 
+ void
+ socks_rmaddr(const int s, const int takelock);
++
++int
++socks_controlisours(const socksfd_t *socksfd);
++/*
++ * Returns true unless the control descriptor of "socksfd", a connect in
++ * progress, is known to be another socket than the one we created for it
++ * (closed and the number reused since).  Async-signal safe.
++ */
+ /*
+  * If "takelock" is true, it means the function should take the
+  * socksfdv/addrlock.
+--- a/lib/address.c
++++ b/lib/address.c
+@@ -412,7 +412,8 @@
+                 */
+                if (socksfdv[d].state.inprogress
+                &&  socksfdv[d].control != -1
+-               &&  socksfdv[d].control != d)
++               &&  socksfdv[d].control != d
++               &&  socks_controlisours(&socksfdv[d]))
+                   close(socksfdv[d].control);
+                break;
+ 
+@@ -572,6 +573,16 @@
+                              "connect in progress (closed and reused)";
+                break;
+             }
++
++            /*
++             * Still our placeholder: ours.  The address checks below can
++             * not match while the connect is in progress (the placeholder's
++             * local address is not the control socket's, nor even of its
++             * family after socks_resocket()), and callers drop entries that
++             * are not ours, i.e. would tear down a live connect.
++             */
++            matched = 1;
++            break;
+          }
+ 
+          if (!IPADDRISBOUND(&socksfd.local)) {
+@@ -703,8 +714,9 @@
+ {
+    const char *function = "socks_addrcontrol()";
+    addrlockopaque_t lock;
++   struct stat inuse;
+    char fdsentstr[1024], fdinusestr[sizeof(fdsentstr)];
+-   int i;
++   int i, inuseok;
+ 
+    slog(LOG_DEBUG, "%s: sent fd %d (%s), in use fd %d (%s)",
+         function,
+@@ -719,6 +731,21 @@
+    if (takelock)
+       socks_addrlock(F_RDLCK, &lock);
+ 
++   /*
++    * Where we know which socket an entry's control socket is (a connect in
++    * progress), match on that, not on the descriptor number: the number may
++    * have been closed elsewhere and reused, by now even for the control
++    * socket of another connect.
++    */
++   inuseok = (fstat(controlinuse, &inuse) == 0);
++
++#define CONTROLMATCHES(i)                                                     \
++   (socksfdv[(i)].controlino != 0 ?                                           \
++       (inuseok                                                               \
++     && inuse.st_dev == socksfdv[(i)].controldev                              \
++     && inuse.st_ino == socksfdv[(i)].controlino)                             \
++   :   fdisdup(controlinuse, socksfdv[(i)].control))
++
+    if (socks_isaddr(controlsent, 0)) {
+       /*
+        * First check the index corresponding to what the descriptor should
+@@ -726,7 +753,9 @@
+        * we sent the descriptor to the connect-process, and now.
+        * If it doesn't match, we will have to go through all of the indexes.
+        */
+-      if (fdisdup(controlsent, socksfdv[controlsent].control)) {
++      if (socksfdv[controlsent].controlino != 0 ?
++          CONTROLMATCHES(controlsent)
++      :   fdisdup(controlsent, socksfdv[controlsent].control)) {
+          if (takelock)
+             socks_addrunlock(&lock);
+ 
+@@ -741,9 +770,10 @@
+       if (socksfdv[i].state.command == -1)
+          continue;
+ 
+-      if (fdisdup(controlinuse, socksfdv[i].control))
++      if (CONTROLMATCHES(i))
+          break;
+    }
++#undef CONTROLMATCHES
+ 
+    if (takelock)
+       socks_addrunlock(&lock);
+@@ -854,7 +884,16 @@
+          break;
+ 
+       case SOCKS_CONNECT:
+-         /* only descriptor for connect is the one client has. */
++         /*
++          * Once connected, the only descriptor is the one the client has.
++          * While in progress the entry also names our control socket, which
++          * whoever drops the entry closes: the copy needs a descriptor of
++          * its own for it, or dropping one entry closes the control socket
++          * under the other (and then the number, reused by then, again).
++          */
++         if (old->state.inprogress && old->control != -1)
++            if ((new->control = dup(old->control)) == -1)
++               return NULL;
+          break;
+ 
+       default:
+@@ -864,6 +903,20 @@
+    return new;
+ }
+ 
++int
++socks_controlisours(socksfd)
++   const socksfd_t *socksfd;
++{
++   struct stat st;
++
++   if (socksfd->controlino == 0)
++      return 1;   /* not known; as before. */
++
++   return fstat(socksfd->control, &st) == 0
++   &&     st.st_dev == socksfd->controldev
++   &&     st.st_ino == socksfd->controlino;
++}
++
+ void
+ socks_addrlock(locktype, lock)
+    const int locktype;
+--- a/lib/connectchild.c
++++ b/lib/connectchild.c
+@@ -679,7 +679,8 @@
+       &&  old.state.inprogress
+       &&  old.control != -1
+       &&  old.control != s
+-      &&  old.control != control)
++      &&  old.control != control
++      &&  socks_controlisours(&old))
+          close(old.control);
+ 
+       /* s is the placeholder now; remember which socket it is. */
+@@ -687,6 +688,12 @@
+          socksfd.pendingdev = st.st_dev;
+          socksfd.pendingino = st.st_ino;
+       }
++
++      /* and which socket our control socket is. */
++      if (fstat(control, &st) == 0) {
++         socksfd.controldev = st.st_dev;
++         socksfd.controlino = st.st_ino;
++      }
+    }
+    socksfd.state.command       = packet->req.command;
+    socksfd.state.version       = packet->req.version;
+@@ -1541,7 +1548,7 @@
+    ssize_t rc;
+    size_t gotpackets;
+    char emsg[256], b[5][256];
+-   int fdexpect, s, ioc;
++   int fdexpect, s, ioc, ctlgone;
+ #if HAVE_GSSAPI
+    char gssapistatemem[MAX_GSS_STATE];
+ #endif /* HAVE_GSSAPI */
+@@ -1830,6 +1837,39 @@
+       }
+ 
+       s = socks_addrcontrol(childres.s, child_s, 0);
++
++      if (s != -1
++      &&  socks_getaddr(s, &socksfd, 0) != NULL
++      &&  socksfd.state.inprogress
++      &&  !socks_controlisours(&socksfd)) {
++         /*
++          * Our descriptor for the control socket was closed elsewhere (and
++          * the number may be in use for something else now), but child_s
++          * is that same socket: carry on with a descriptor of our own for
++          * it, never with the old number.
++          */
++         const int newcontrol = dup(child_s);
++         const char *msgv[] =
++         { function,
++           ": ",
++           "control fd ",
++           ltoa((long)socksfd.control, b[0], sizeof(b[0])),
++           " of fd ",
++           ltoa((long)s, b[1], sizeof(b[1])),
++           " was closed elsewhere; using fd ",
++           ltoa((long)newcontrol, b[2], sizeof(b[2])),
++           " for it",
++           NULL
++         };
++
++         signalslog(LOG_WARNING, msgv);
++
++         if (newcontrol != -1) {
++            socksfd.control = newcontrol;
++            socks_addaddr(s, &socksfd, 0);
++         }
++      }
++
+       close(child_s);
+ 
+       if (s == -1) {
+@@ -1948,7 +1988,23 @@
+                signalslog(LOG_DEBUG, msgv);
+             }
+ 
+-            if (socks_dup2(socksfd.control, s) == -1) {
++            ctlgone = !socks_controlisours(&socksfd);
++            if (ctlgone) {
++               const char *msgv[] =
++               { function,
++                 ": ",
++                 "control fd ",
++                 ltoa((long)socksfd.control, b[0], sizeof(b[0])),
++                 " of fd ",
++                 ltoa((long)s, b[1], sizeof(b[1])),
++                 " is no longer our socket (closed elsewhere); failing "
++                 "the connect",
++                 NULL
++               };
++
++               signalslog(LOG_WARNING, msgv);
++            }
++            else if (socks_dup2(socksfd.control, s) == -1) {
+                const char *msgv[] =
+                { function,
+                  ": ",
+@@ -1962,9 +2018,26 @@
+                };
+ 
+                signalslog(LOG_WARNING, msgv);
++               ctlgone = (errno == EBADF);
+ 
+-               SASSERT(errno != EBADF);
++               if (!ctlgone) {
++                  socks_addaddr(s, &socksfd, 0);
++                  break;
++               }
++            }
+ 
++            if (ctlgone) {
++               /*
++                * Our control socket is gone: something closed the number
++                * while the connect was in progress.  Fail this connect
++                * rather than abort the program, and never close() or
++                * dup2() the old number, it may be in use for something
++                * else by now.
++                */
++               shutdown(s, SHUT_RDWR);
++               socksfd.control          = s;
++               socksfd.state.inprogress = 0;
++               socksfd.state.err        = ECONNREFUSED;
+                socks_addaddr(s, &socksfd, 0);
+                break;
+             }
