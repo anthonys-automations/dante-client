@@ -4,7 +4,7 @@
 
 # libdsocks.so built using Alpine's patches and flags plus
 # dante-connectchild-workers.patch and dante-ipv6-gateway.patch.
-FROM docker.io/library/alpine:3.24 AS dante
+FROM docker.io/library/alpine:3.25 AS dante
 ARG DANTE_VERSION=1.4.4
 ARG DANTE_SHA256=1973c7732f1f9f0a4c0ccf2c1ce462c7c25060b25643ea90f9b98f53a813faec
 ARG APORTS=https://raw.githubusercontent.com/alpinelinux/aports/3.24-stable/community/dante
@@ -40,7 +40,7 @@ RUN apk add --no-cache coreutils python3
 COPY test/ /test/
 RUN --network=none /test/run.sh /out/libdsocks.so
 
-FROM docker.io/library/alpine:3.24
+FROM docker.io/library/alpine:3.25
 COPY --from=tested /out/libdsocks.so /usr/lib/libdsocks.so
 # Override when building a release; ad-hoc builds remain identifiable.
 ARG GIT_COMMIT=unknown
